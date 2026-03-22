@@ -83,6 +83,62 @@ def init_models_info_cache():
                 logger.warning(f"Impossible de charger les infos pour {key}: {e}")
 
 
+def rename_state_dict_prefix(state_dict, old_prefix, new_prefix):
+    """Renomme un préfixe de clés dans un state_dict si nécessaire."""
+    if not any(key.startswith(old_prefix) for key in state_dict):
+        return state_dict, False
+
+    remapped_state_dict = {}
+    for key, value in state_dict.items():
+        if key.startswith(old_prefix):
+            key = new_prefix + key[len(old_prefix):]
+        remapped_state_dict[key] = value
+    return remapped_state_dict, True
+
+
+def adapt_state_dict_for_model(state_dict, target_model, model_name):
+    """
+    Adapte certains checkpoints à la structure du modèle courant.
+
+    Le checkpoint HRNet a été sauvegardé dans un environnement où les poids de
+    l'encodeur étaient préfixés par `encoder.model.`. Sur Heroku, selon la
+    version de timm/smp réellement utilisée, le même encodeur peut exposer des
+    clés `encoder.`. On remappe donc automatiquement les clés quand ce cas se
+    présente pour garder un chargement strict.
+    """
+    adapted_state_dict = state_dict
+
+    adapted_state_dict, renamed = rename_state_dict_prefix(adapted_state_dict, "module.", "")
+    if renamed:
+        logger.info("Checkpoint détecté avec préfixe 'module.' : suppression automatique")
+
+    if model_name != "hrnet":
+        return adapted_state_dict
+
+    target_keys = target_model.state_dict().keys()
+    source_uses_encoder_model = any(key.startswith("encoder.model.") for key in adapted_state_dict)
+    target_uses_encoder_model = any(key.startswith("encoder.model.") for key in target_keys)
+
+    if source_uses_encoder_model and not target_uses_encoder_model:
+        adapted_state_dict, renamed = rename_state_dict_prefix(
+            adapted_state_dict,
+            "encoder.model.",
+            "encoder.",
+        )
+        if renamed:
+            logger.info("Adaptation du checkpoint HRNet : 'encoder.model.' -> 'encoder.'")
+    elif target_uses_encoder_model and not source_uses_encoder_model:
+        adapted_state_dict, renamed = rename_state_dict_prefix(
+            adapted_state_dict,
+            "encoder.",
+            "encoder.model.",
+        )
+        if renamed:
+            logger.info("Adaptation du checkpoint HRNet : 'encoder.' -> 'encoder.model.'")
+
+    return adapted_state_dict
+
+
 def load_model(model_name):
     """Charge le modèle PyTorch (avec cache)"""
     global model, current_model_name, models_cache
@@ -145,6 +201,7 @@ def load_model(model_name):
             return False
 
         # Charger les poids dans le modèle
+        state_dict = adapt_state_dict_for_model(state_dict, new_model, model_name)
         new_model.load_state_dict(state_dict)
         new_model.eval()
         new_model.to(DEVICE)
